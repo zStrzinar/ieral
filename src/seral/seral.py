@@ -3,6 +3,7 @@ import numpy as np
 from eral.eral_score import eral_score_with_normalization
 from eral.time_series_helpers import _remove_nan_padding_single
 from eral.time_series_alignment import sync_n_series_to_prototype, get_score_and_shift
+from .noise_estimation import variance_of_diff
 
 class Cluster:
     """ Class representing a cluster in the evolving time series clustering
@@ -22,12 +23,17 @@ class Cluster:
 
     psv: np.ndarray
     pcv: np.ndarray
+    pdv: np.ndarray
+    pdv_m2: np.ndarray
+    pdv_m2_count: np.ndarray
     number_of_points: int
+    initial_std: float
+    initial_std_count: int
     alpha: float
     id: int
     eral_exclusion_zone: float = 0.2
 
-    def __init__(self, sample: np.ndarray, id: int,  alpha: float = 0.1, exclusion_zone: float = 0.2):
+    def __init__(self, sample: np.ndarray, id: int,  alpha: float = 0.1, exclusion_zone: float = 0.2, prior_std_band_weight: int = 1, prior_std: float|str = "variance_of_diff"):
         """ Initialize the cluster with a sample.
 
         Choosing :param:`alpha`: 1.0 --> only use region where all samples were used, results in a short prototype, 
@@ -40,6 +46,24 @@ class Cluster:
 
         self.psv = sample
         self.pcv = np.ones_like(sample)
+        if prior_std_band_weight <= 0:
+            self.pdv_m2 = np.zeros_like(sample)
+            self.pdv_m2_count = np.ones_like(sample)
+            self.initial_std = 0
+            self.initial_std_count = 0
+        else:
+            match prior_std:
+                case "variance_of_diff":
+                    sample_std = variance_of_diff(sample)
+                case _:
+                    if type(prior_std) is float:
+                        sample_std = prior_std
+                    else:
+                        raise ValueError("prior_std should be either 'variance_of_diff' or a float")
+            self.initial_std = sample_std
+            self.pdv_m2 = np.full_like(sample, prior_std_band_weight * (sample_std**2))
+            self.pdv_m2_count = np.zeros_like(sample) + prior_std_band_weight
+            self.initial_std_count = prior_std_band_weight
         self.number_of_points = 1
         self.alpha = alpha
         self.id = id
@@ -65,7 +89,7 @@ class Cluster:
         if min_new_length > 1:
             raise ValueError("min_new_length should be less than 1")
         
-        new_psv, new_pcv, common_time = self._get_new_components(sample)
+        new_psv, new_pcv, new_pdv_m2, new_pdv_m2_count, common_time = self._get_new_components(sample)
 
         start_idx, end_idx = self._calculate_crisp_prototype_boundaries(new_psv, new_pcv, self.alpha)
         new_prototype = new_psv[start_idx:end_idx]
@@ -77,6 +101,8 @@ class Cluster:
         self.pcv = new_pcv
         self.number_of_points += 1
         # self.common_time = common_time
+        self.pdv_m2 = new_pdv_m2
+        self.pdv_m2_count = new_pdv_m2_count
 
         return True
 
@@ -111,19 +137,19 @@ class Cluster:
         alignment of the sample and the crisp prototype.
 
         :param sample: Sample to be aligned to the prototype
-        :return: Tuple of the shifted sample, the shifted PSV, alignment
+        :return: Tuple of the shifted sample, the shifted PSV, alignment and common time points
         """
 
         alignment: int = self._get_alignment_of_sample_to_psv(sample)
 
         # Use obtained optimal alignment to shift the PSV
         psv = self.psv
-        common_time, shifted_sample, shifted_psv = sync_n_series_to_prototype(prototype=psv,
-                                                                              series=[sample],
-                                                                              shifts=[alignment],
-                                                                              exclusion_zone=self.eral_exclusion_zone)
+        common_time, shifted_samples, shifted_psv = sync_n_series_to_prototype(prototype=psv,
+                                                                               series=[sample],
+                                                                               shifts=[alignment])
         
-        return shifted_sample[0], shifted_psv, alignment, common_time
+        return shifted_samples[0], shifted_psv, alignment, common_time
+    
 
     def _get_shifted_sample_and_psv(self, sample: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """ Shift the sample and the PSV to align them 
@@ -170,34 +196,50 @@ class Cluster:
 
         return new_pcv
 
-    def _generate_new_psv(self, aligned_sample: np.ndarray, aligned_psv: np.ndarray) -> np.ndarray:
+    def _generate_new_psv(self, aligned_sample: np.ndarray, aligned_psv: np.ndarray, aligned_new_pcv: np.ndarray) -> np.ndarray:
         """ Generate a new PSV by adding the new aligned sample to the existing PSV """
 
         assert len(aligned_sample) == len(aligned_psv), ("Aligned sample and aligned PSV should have the same length. "
                                                                         f"Lengths are {len(aligned_sample)} and "
                                                                         f"{len(aligned_psv)}")
         
-        # Calculate the weights
-        weight_new_sample = 1 / (self.number_of_points + 1)
-        weight_old_prototype = self.number_of_points / (self.number_of_points + 1)
+        if aligned_new_pcv is None:
+            # # Calculate the weights
+            # weight_new_sample = 1 / (self.number_of_points + 1)
+            # weight_old_prototype = self.number_of_points / (self.number_of_points + 1)
 
-        # Calculate the new prototype
-        
-        aligned_psv_nan_mask = np.isnan(aligned_psv)
-        aligned_sample_nan_mask = np.isnan(aligned_sample)
+            # # Calculate the new prototype
+            # aligned_psv_nan_mask = np.isnan(aligned_psv)
+            # aligned_sample_nan_mask = np.isnan(aligned_sample)
 
-        sample_weights_vector = np.zeros_like(aligned_sample)+weight_new_sample
-        prototype_weights_vector = np.zeros_like(aligned_psv)+weight_old_prototype
-        # Weights should be weight_new_sample and weight_old_prototype where neither of the values is NaN
-        pass
+            # sample_weights_vector = np.zeros_like(aligned_sample)+weight_new_sample
+            # prototype_weights_vector = np.zeros_like(aligned_psv)+weight_old_prototype
+            
+            # # Weights should be weight_new_sample and weight_old_prototype where neither of the values is NaN
+            # pass
 
-        # At regions where only the sample is NaN, the prototype should be used
-        sample_weights_vector[aligned_sample_nan_mask] = 0
-        prototype_weights_vector[aligned_sample_nan_mask] = 1
+            # # At regions where only the sample is NaN, the prototype should be used
+            # sample_weights_vector[aligned_sample_nan_mask] = 0
+            # prototype_weights_vector[aligned_sample_nan_mask] = 1
 
-        # At regions where only the prototype is NaN, the sample should be used
-        sample_weights_vector[aligned_psv_nan_mask] = 1
-        prototype_weights_vector[aligned_psv_nan_mask] = 0
+            # # At regions where only the prototype is NaN, the sample should be used
+            # sample_weights_vector[aligned_psv_nan_mask] = 1
+            # prototype_weights_vector[aligned_psv_nan_mask] = 0
+            raise ValueError("aligned_new_pcv should not be None")
+        else:
+            assert len(aligned_new_pcv) == len(aligned_psv), ("Aligned new PCV and aligned PSV should have the same length. "
+                                                                        f"Lengths are {len(aligned_new_pcv)} and "
+                                                                        f"{len(aligned_psv)}")
+            assert np.count_nonzero(np.isnan(aligned_new_pcv)) == 0, ("New PCV should not have NaN values")
+            old_number_of_points = self.number_of_points
+            new_number_of_points = old_number_of_points + 1
+            
+            aligned_new_point_count = aligned_new_pcv * new_number_of_points
+            sample_nan_mask = np.isnan(aligned_sample)
+            aligned_old_point_count = aligned_new_point_count - np.bitwise_not(sample_nan_mask)
+
+            sample_weights_vector = np.bitwise_not(sample_nan_mask) / aligned_new_point_count
+            prototype_weights_vector = aligned_old_point_count / aligned_new_point_count
 
         # The sum of the weights should be 1
         assert np.allclose(sample_weights_vector+prototype_weights_vector, 1), ("Sample and prototype weights should sum to 1")
@@ -209,7 +251,80 @@ class Cluster:
         
         return new_prototype
 
-    def _get_new_components(self, sample: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+
+    def _generate_new_m2(self, aligned_sample: np.ndarray, aligned_new_psv: np.ndarray, aligned_old_psv: np.ndarray, aligned_old_m2: np.ndarray) -> np.ndarray:
+        """ Generate a new m2 used in new Prototype Deviation Vector """
+        start_idx, end_idx = self._get_start_and_end_from_aligned_sample(aligned_sample)
+
+        new_m2 = aligned_old_m2.copy()
+        old_m2_nan_mask = np.isnan(aligned_old_m2) # This mask shows where the PSV, M2, PDV have expanded since the last update
+        new_m2[old_m2_nan_mask] = 0 # This line sets the value of the new M2 to the initial std where the old M2 is NaN (i.e. where the PSV has just expanded)
+        assert np.count_nonzero(np.isnan(aligned_new_psv)) == 0, ("New PSV should not have NaN values")
+        aligned_old_psv_nan_mask = np.isnan(aligned_old_psv)
+        assert np.equal(aligned_old_psv_nan_mask, old_m2_nan_mask).all(), ("Old PSV and old M2 should have the same NaN values")
+        aligned_old_psv_copy = aligned_old_psv.copy()
+        aligned_old_psv_copy[aligned_old_psv_nan_mask] = 0 # This will result in new M2 having the value of 0 where the old PSV is NaN (i.e. where the PSV has just expanded)
+        new_m2[start_idx:end_idx] += (aligned_sample[start_idx:end_idx] - aligned_new_psv[start_idx:end_idx])*(aligned_sample[start_idx:end_idx] - aligned_old_psv_copy[start_idx:end_idx])
+        new_m2[old_m2_nan_mask] = self.initial_std_count * self.initial_std**2 # This is here just for testing purposes, remove it if you see it later on
+        assert np.count_nonzero(np.isnan(new_m2)) == 0, ("New m2 should not have NaN values")
+        return new_m2
+    
+    
+    # def _generate_new_pdv(self, aligned_new_pcv: np.ndarray, new_m2: np.ndarray) -> np.ndarray:
+    #     new_number_of_points = self.number_of_points + 1
+    #     aligned_new_point_count = aligned_new_pcv * new_number_of_points
+
+    #     new_pdv = np.sqrt(new_m2 / aligned_new_point_count)
+    #     return new_pdv
+    def _generate_new_pdv(self, aligned_new_pdv_m2_count: np.ndarray, new_m2: np.ndarray) -> np.ndarray:
+        new_pdv = np.sqrt(new_m2 / aligned_new_pdv_m2_count)
+        new_pdv = np.nan_to_num(new_pdv, nan=0)
+        return new_pdv
+    
+    def _get_expanded_pdv_m2_count(self, aligned_psv: np.ndarray) -> np.ndarray:
+        """ Get the expanded PDV M2 count vector, expanded the same way as PSV and PCV """
+        # aligned sample: -----XXXXXXXXX
+        # aligned PSV:    XXXXXXXXXX----
+        # old M2:         XXXXXXXXXX    
+        # new M2:         XXXXXXXXXX----
+
+        assert len(aligned_psv) >= len(self.pdv_m2_count), ("Aligned PSV should be at least as long as the old M2 count")
+        new_m2_count: np.ndarray = np.full_like(aligned_psv, np.nan)
+        mask: np.ndarray = np.isnan(aligned_psv)
+        old_m2_count = self.pdv_m2_count
+        assert np.count_nonzero(np.bitwise_not(mask)) == len(old_m2_count)
+        new_m2_count[np.bitwise_not(mask)] = old_m2_count
+        return new_m2_count
+
+    @property
+    def pdv(self) -> np.ndarray:
+        """ Get the Prototype Deviation Vector """
+        return self._generate_new_pdv(self.pdv_m2_count, self.pdv_m2)
+
+    @property
+    def crisp_pdv(self) -> np.ndarray:
+        """ Get the Crisp Prototype Deviation Vector """
+        start, end = self._get_crisp_prototype_boundaries()
+        return self.pdv[start:end]
+
+    @staticmethod
+    def _get_start_and_end_from_aligned_sample(aligned_sample: np.ndarray) -> tuple[int, int]:
+        """ Given an aligned sample, get the start and end index of the new sample in the PSV
+
+        The aligned sample is assumed to start and/or end with NaN values. The start and end index of the new sample
+        are found by counting the number of NaN values at the start and end of the aligned sample.
+
+        :param aligned_sample: Aligned sample
+        :return: Tuple of the start and end index of the new sample in the PSV
+        """
+
+        start_idx = np.argmax(~np.isnan(aligned_sample))
+        end_idx = len(aligned_sample) - np.argmax(~np.isnan(aligned_sample[::-1]))
+
+        return start_idx, end_idx
+
+
+    def _get_new_components(self, sample: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """ Get the new PSV, the new PCV, and the common time points
         
         The new sample is aligned to the existing crisp prototype. The lag is used to align the sample and the
@@ -220,7 +335,7 @@ class Cluster:
         This method does not update the cluster, only calculates the new components.
 
         :param sample: New sample to be added to the cluster
-        :return: Tuple of the new PSV, the new PCV, and the common time points
+        :return: Tuple of the new PSV, the new PCV, the new PDV M2, and the common time points
         """
 
         shifted_sample, shifted_psv, alignment, common_time = self._get_shifted_sample_and_psv_with_alignment(sample)
@@ -230,13 +345,49 @@ class Cluster:
 
         new_pcv = self._generate_new_pcv(start_idx=alignment, end_idx=alignment+len(sample))
 
-        new_psv = self._generate_new_psv(shifted_sample, shifted_psv)
+        new_psv = self._generate_new_psv(shifted_sample, shifted_psv, new_pcv)
 
         assert len(new_psv) == len(new_pcv), ("New PSV and new PCV should have the same length. "
                                                                             f"Lengths are {len(new_psv)} and "
                                                                             f"{len(new_pcv)}")
         
-        return new_psv, new_pcv, common_time
+        aligned_old_m2 = self._get_expanded_m2(shifted_psv)
+
+        new_pdv_m2 = self._generate_new_m2(aligned_sample=shifted_sample,
+                                           aligned_new_psv=new_psv,
+                                           aligned_old_psv=shifted_psv,
+                                           aligned_old_m2=aligned_old_m2)
+        
+        assert len(new_pdv_m2) == len(new_pcv), ("New M2 and new PCV should have the same length. "
+                                                                            f"Lengths are {len(new_pdv_m2)} and "
+                                                                            f"{len(new_pcv)}")
+        
+        new_pdv_m2_count = self._get_expanded_pdv_m2_count(shifted_psv)
+        # assert np.count_nonzero(np.isnan(new_pdv_m2_count)) == 0, ("New PDV M2 count should not have NaN values")
+        assert len(new_pdv_m2_count) == len(shifted_sample), ("New PDV M2 count and shifted sample should have the same length. "
+                                                                            f"Lengths are {len(new_pdv_m2_count)} and "
+                                                                            f"{len(shifted_sample)}")
+        new_pdv_m2_count[np.isnan(new_pdv_m2_count)] = self.initial_std_count # 0 # This line sets the value of the new PDV M2 count to initial value where the PSV has just expanded
+        new_pdv_m2_count[np.bitwise_not(np.isnan(shifted_sample))] += 1
+
+        return new_psv, new_pcv, new_pdv_m2, new_pdv_m2_count, common_time
+
+    def _get_expanded_m2(self, aligned_psv: np.ndarray) -> np.ndarray:
+        """ Returns the M2 vector, expanded in the same way as PSV and PCV"""
+        
+        # aligned sample: -----XXXXXXXXX
+        # aligned PSV:    XXXXXXXXXX----
+        # old M2:         XXXXXXXXXX    
+        # new M2:         XXXXXXXXXX----
+
+        assert len(aligned_psv) >= len(self.pdv_m2), ("Aligned PSV should be at least as long as the old M2")
+        new_m2: np.ndarray = np.full_like(aligned_psv, np.nan)
+        mask: np.ndarray = np.isnan(aligned_psv)
+        old_m2 = self.pdv_m2
+        assert np.count_nonzero(np.bitwise_not(mask)) == len(old_m2)
+        new_m2[np.bitwise_not(mask)] = old_m2
+        return new_m2
+        
 
     def add_sample(self, sample: np.ndarray):
         """ Add a new sample to the cluster
@@ -250,12 +401,15 @@ class Cluster:
         :return: None
         """
 
-        new_psv, new_pcv, common_time = self._get_new_components(sample)
+        new_psv, new_pcv, new_m2, new_pdv_m2_count, common_time = self._get_new_components(sample)
+        assert len(new_psv) == len(new_pcv) == len(new_m2) == len(new_pdv_m2_count), ("New PSV, new PCV, new M2, and new PDV M2 count should have the same length. ")
 
         # self.common_time = common_time
         self.psv = new_psv
         self.pcv = new_pcv
         self.number_of_points += 1
+        self.pdv_m2 = new_m2
+        self.pdv_m2_count = new_pdv_m2_count
 
     @staticmethod
     def distance(prototype: np.ndarray, sample: np.ndarray, eral_exclusion_zone: float) -> float:
@@ -292,8 +446,74 @@ class Cluster:
         factor = (prototype_len * sample_len) / (overlap_len ** 2)
 
         return eral_dist * normalization * (factor ** 2)
+    
+    @staticmethod
+    def find_subarray_indices(full: np.ndarray, subarray: np.ndarray) -> tuple[int, int]:
+        """Find the start and stop indices of the second array within the first array."""
+        full_str = ','.join(map(str, full))
+        subarray_str = ','.join(map(str, subarray))
+        
+        start_idx = full_str.find(subarray_str)
+        if start_idx == -1:
+            raise ValueError("Second array is not a subset of the first array")
+        
+        start = full_str[:start_idx].count(',')
+        stop = start + len(subarray)
+        
+        return start, stop
 
-    def calculate_distance(self, sample: np.ndarray) -> float:
+
+    @staticmethod
+    def _interval_distance_with_given_alignment(sample: np.ndarray, psv: np.ndarray, prototype_band: np.ndarray, total_alignment: int, prototype_in_psv) -> float:
+        
+        assert len(psv) == len(prototype_band), ("PSV and prototype band should have the same length")
+
+        _, shifted_samples, shifted_psv = sync_n_series_to_prototype(prototype=psv,
+                                                                     series=[sample],
+                                                                     shifts=[total_alignment])
+        
+        _, _, shifted_prototype_band = sync_n_series_to_prototype(prototype=prototype_band,
+                                                                  series=[sample],
+                                                                  shifts=[total_alignment])
+
+        shifted_sample = shifted_samples[0]
+        assert len(shifted_sample) == len(shifted_psv), ("Shifted sample and shifted PSV should have the same length")
+        assert len(shifted_psv) == len(shifted_prototype_band), ("Shifted PSV and prototype band should have the same length")
+
+        # Count samples in the prototype band
+        upper_band_limit = shifted_psv + shifted_prototype_band
+        lower_band_limit = shifted_psv - shifted_prototype_band
+        sample_in_band_mask = np.bitwise_and(shifted_sample <= upper_band_limit, shifted_sample >= lower_band_limit)
+        # sample_in_band_mask = np.nan_to_num(sample_in_band_mask, nan=False) # NaNs are present where the sample is nan
+
+        proportion_of_samples_in_band = np.count_nonzero(sample_in_band_mask) / len(sample)
+
+        prototype_len = len(_remove_nan_padding_single(prototype_in_psv))
+        sample_len = len(_remove_nan_padding_single(sample))
+        overlap_len = np.count_nonzero(sample_in_band_mask)
+        if overlap_len == 0:
+            return np.inf
+        else:
+            factor = (prototype_len * sample_len) / (np.count_nonzero(sample_in_band_mask) ** 2)
+            return (1 - proportion_of_samples_in_band) * (factor)**2
+        
+    @staticmethod
+    def interval_distance(prototype: np.ndarray, sample: np.ndarray, psv: np.ndarray, eral_exclusion_zone: float, prototype_band: np.ndarray) -> float:
+        start_idx, end_idx = Cluster.find_subarray_indices(psv, prototype)
+        
+        # Get optimal alignment of the new sample to the crisp prototype
+        alignment: int = get_score_and_shift(prototype, sample, exclusion_zone=eral_exclusion_zone, apply_zero_mean=False)[1] # TODO: apply zero mean is fixed, check if it should be changed
+
+        total_alignment =  alignment + start_idx
+        assert len(psv) == len(prototype_band), ("PSV and prototype band should have the same length")
+
+        prototype_in_psv = np.full_like(psv, np.nan)
+        prototype_in_psv[start_idx:end_idx] = prototype
+
+        # return Cluster._interval_distance_with_given_alignment(sample, prototype_in_psv, prototype_band, total_alignment)
+        return Cluster._interval_distance_with_given_alignment(sample, psv, prototype_band, total_alignment, prototype_in_psv)
+
+    def calculate_distance(self, sample: np.ndarray, mode: str = "interval") -> float:
         """ Calculate the distance of the sample to the prototype, using the ERAL score
 
         ERAL score with normalization is used to calculate the error in alignment of the sample to the prototype.
@@ -304,8 +524,13 @@ class Cluster:
         :param sample: Sample to be compared to the prototype
         :return: Distance
         """
-
-        return self.distance(self.prototype, sample, self.eral_exclusion_zone)
+        match mode.lower():
+            case "eral":
+                return self.distance(self.prototype, sample, self.eral_exclusion_zone)
+            case "interval":
+                return self.interval_distance(self.prototype, sample, self.psv, self.eral_exclusion_zone, self.pdv)
+            case _:
+                raise ValueError(f"Mode {mode} is not supported. Supported modes are 'eral' and 'interval'.")
 
 
     @staticmethod
@@ -382,6 +607,10 @@ class Cluster:
         if not deep:
             new_cluster = self.__class__(sample=self.psv)
             new_cluster.pcv = self.pcv.copy()
+            new_cluster.pdv_m2 = self.pdv_m2.copy()
+            new_cluster.pdv_m2_count = self.pdv_m2_count.copy()
+            new_cluster.initial_std = self.initial_std
+            new_cluster.initial_std_count = self.initial_std_count
             new_cluster.number_of_points = self.number_of_points
             new_cluster.alpha = self.alpha
             new_cluster.id = new_id
@@ -390,6 +619,10 @@ class Cluster:
         
         new_cluster = self.__class__(sample=self.psv.copy(), id = new_id)
         new_cluster.pcv = self.pcv.copy()
+        new_cluster.pdv_m2 = self.pdv_m2.copy()
+        new_cluster.pdv_m2_count = self.pdv_m2_count.copy()
+        new_cluster.initial_std = self.initial_std
+        new_cluster.initial_std_count = self.initial_std_count
         new_cluster.number_of_points = self.number_of_points
         new_cluster.alpha = self.alpha
         new_cluster.eral_exclusion_zone = self.eral_exclusion_zone
@@ -406,7 +639,7 @@ class Cluster:
         :param new_id: New id for the merged cluster. If None, the id of this cluster is used.
         """
 
-        success = self.try_merge(other_cluster, new_alpha, new_id, new_min_length=0)
+        success = self.try_merge(other_cluster, new_alpha, new_id, min_new_length=0)
         if not success:
             raise Exception("Merge was not successful")
         return
@@ -454,7 +687,7 @@ class Cluster:
         alignment = prototype_alignment + my_prototype_start - other_prototype_start
         
 
-        # Calculate the new PCV
+
         # alignment: int = self._get_alignment_of_sample_to_psv(other_prototype)
 
         _, shifted_other_pcv, shifted_my_pcv = sync_n_series_to_prototype(prototype=my_pcv,
@@ -471,8 +704,10 @@ class Cluster:
                                                                                     shifts=[alignment])
         shifted_other_psv = shifted_other_psv[0]
 
-        weight_my_psv = my_count / (my_count + other_count)
-        weight_other_psv = other_count / (my_count + other_count)
+        my_points_count = my_count * shifted_my_pcv
+        other_points_count = other_count * shifted_other_pcv
+        weight_my_psv = my_points_count / (my_points_count + other_points_count)
+        weight_other_psv = other_points_count / (my_points_count + other_points_count)
 
         aligned_my_psv_nan_mask = np.isnan(shifted_my_psv)
         aligned_other_psv_nan_mask = np.isnan(shifted_other_psv)
@@ -498,6 +733,7 @@ class Cluster:
 
         new_psv = np.nansum(np.array([weighted_my_psv, weighted_other_psv]), axis=0)
 
+
         # Remove padding where pcv is 0
         start_idx = np.argmax(new_pcv>0)
         end_idx = len(new_pcv) - np.argmax(new_pcv[::-1]>0)
@@ -511,12 +747,72 @@ class Cluster:
 
         if final_prototype_length < len(my_prototype)*min_new_length:
             return False
+        
+        _, other_aligned_pdv_m2, my_aligned_pdv_m2 = sync_n_series_to_prototype(prototype=self.pdv_m2,
+                                                                                    series=[other_cluster.pdv_m2],
+                                                                                    shifts=[alignment])
+        other_aligned_pdv_m2 = other_aligned_pdv_m2[0]
+
+        _, other_aligned_pdv_m2_count, my_aligned_pdv_m2_count = sync_n_series_to_prototype(prototype=self.pdv_m2_count,
+                                                                                    series=[other_cluster.pdv_m2_count],
+                                                                                    shifts=[alignment])
+        other_aligned_pdv_m2_count = other_aligned_pdv_m2_count[0]
+        
+        new_pdv_m2, new_pdv_m2_count = self._get_merged_pdv(my_aligned_pdv_m2, 
+                                                            my_aligned_pdv_m2_count, 
+                                                            shifted_my_psv,
+                                                            other_aligned_pdv_m2, 
+                                                            other_aligned_pdv_m2_count,
+                                                            shifted_other_psv)
+        
+        # if start_idx != 0 or end_idx != len(new_pcv):
+        new_pdv_m2 = new_pdv_m2[start_idx:end_idx]
+        new_pdv_m2_count = new_pdv_m2_count[start_idx:end_idx]
+        
+        assert len(new_pdv_m2) == len(new_pcv), ("New PDV M2 and new PCV should have the same length. "
+                                                                        f"Lengths are {len(new_pdv_m2)} and "
+                                                                        f"{len(new_pcv)}")
+        assert len(new_pdv_m2_count) == len(new_pcv), ("New PDV M2 count and new PCV should have the same length. "
+                                                                        f"Lengths are {len(new_pdv_m2_count)} and "
+                                                                        f"{len(new_pcv)}")
+        
+        assert np.count_nonzero(np.isnan(new_pdv_m2_count)) == 0, ("New PDV M2 count should not have NaN values")
+        assert np.count_nonzero(np.isnan(new_pdv_m2)) == 0, ("New PDV M2 should not have NaN values")
 
         # Update the cluster
         self.psv = new_psv
         self.pcv = new_pcv
+        self.pdv_m2 = new_pdv_m2
+        self.pdv_m2_count = new_pdv_m2_count
         self.number_of_points += other_count
         self.alpha = new_alpha
         self.id = new_id
 
         return True
+
+    @staticmethod    
+    def _get_merged_pdv(my_aligned_pdv_m2: np.ndarray, 
+                        my_aligned_pdv_m2_count: np.ndarray,
+                        my_aligned_psv: np.ndarray,
+                        other_aligned_pdv_m2: np.ndarray, 
+                        other_aligned_pdv_m2_count: np.ndarray,
+                        other_aligned_psv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """ Get the merged PDV M2 and PDV M2 count vectors """
+        assert len(my_aligned_pdv_m2) == len(my_aligned_pdv_m2_count), ("My PDV M2 and PDV M2 count should have the same length")
+        assert len(my_aligned_pdv_m2) == len(my_aligned_psv), ("My PDV M2 and my PSV should have the same length")
+        assert len(other_aligned_pdv_m2) == len(other_aligned_pdv_m2_count), ("Other PDV M2 and PDV M2 count should have the same length")
+        assert len(other_aligned_pdv_m2) == len(other_aligned_psv), ("Other PDV M2 and other PSV should have the same length")
+        assert len(my_aligned_pdv_m2) == len(other_aligned_pdv_m2), ("My PDV M2 and other PDV M2 should have the same length")
+        
+        my_aligned_pdv_m2 = np.nan_to_num(my_aligned_pdv_m2, nan=0)
+        my_aligned_pdv_m2_count = np.nan_to_num(my_aligned_pdv_m2_count, nan=0)
+        other_aligned_pdv_m2 = np.nan_to_num(other_aligned_pdv_m2, nan=0)
+        other_aligned_pdv_m2_count = np.nan_to_num(other_aligned_pdv_m2_count, nan=0)
+
+        psv_delta = other_aligned_psv - my_aligned_psv
+        psv_delta[np.isnan(psv_delta)] = 0
+
+        new_pdv_m2_count = my_aligned_pdv_m2_count + other_aligned_pdv_m2_count
+        new_pdv_m2 = my_aligned_pdv_m2 + other_aligned_pdv_m2 + psv_delta**2 * my_aligned_pdv_m2_count * other_aligned_pdv_m2_count / new_pdv_m2_count
+        
+        return new_pdv_m2, new_pdv_m2_count

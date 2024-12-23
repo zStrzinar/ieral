@@ -3,7 +3,7 @@ import numpy as np
 # from eral.time_series_helpers import _remove_nan_padding_single, _var_nan_sum
 # from eral.time_series_alignment import sync_n_series_to_prototype, get_score_and_shift
 # from .batch_cluster import BatchCluster as Cluster
-from ieral.ieral import Cluster
+from src.ieral.ieral import Cluster
 
 from collections.abc import Generator
 
